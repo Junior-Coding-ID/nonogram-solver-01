@@ -1,26 +1,6 @@
-// Nonogram solver — rebuild FRESH, sesi tercatat baru 2 Des 2026 (setelah buka 19:00 WIB).
-// Bounty: nonogram-solver-01-run-20261202. Desain: FINAL LOCK v4 (dari arsip AI v3 +
-// cross-check Gemini): DP line-solver eksak forward/backward + cache FNV-1a + DFS
-// inkremental + full probing depth <=2 + lookahead selektif K=16 + branching
-// sel-terbaik-probe + restart Luby basis 64 + binary learning root (top-6) +
-// scheduler P0-P3 + fallback F0/F1/F2. Deterministik penuh: tanpa jam, tanpa
-// random, tanpa env — semua keputusan dari counter kerja (work units) saja.
-// Node 22, plain JS di file .ts (erasable syntax only), hanya node:fs.
-// Ditulis ulang dari desain di sesi ini; bukan salinan kode sesi mana pun.
-
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// ---------------------------------------------------------------------------
-// Konstanta & satuan kerja (FINAL LOCK v4)
-// 1 unit kerja = 1 operasi elemen/transisi DP. Bobot v4:
-//   DP eksak        = 16 + 2*(k+1)*(L+1)
-//   counting DP     =  8 + 1*(k+1)*(L+1)
-//   cache lookup    =  8
-//   assign / undo   =  4
-//   evaluasi kandidat lookahead = 12
-// G = 121.000.000 (kalibrasi: sustained min 28,4 jt unit/dtk / 3 sandbox x 16 dtk x 0,80).
-// ---------------------------------------------------------------------------
 const UNKNOWN = 0;
 const WHITE = 1;
 const BLACK = 2;
@@ -35,21 +15,16 @@ const MAX_BLOCKS = 40;
 const W_DP = (k, L) => 16 + 2 * (k + 1) * (L + 1);
 const W_COUNT = (k, L) => 8 + (k + 1) * (L + 1);
 
-// Saklar eksperimen (evolusi): default = FINAL LOCK v4. Harness spike boleh
-// mengubahnya sebelum run; main() produksi tidak pernah mengubahnya.
 const CFG = {
-  lookahead: true,   // lookahead selektif K=16 per node
-  probeDepth: 2,     // kedalaman probing (0 = mati, 1, 2)
-  probeAtDepth: 2,   // probing di loop DFS sampai depth ini
-  rootProbe: true,   // probing + rootLearn di fase root
-  rootProbeCap: 40000000, // cap kerja fase probing root (cascade i005 ~38 jt; i007 diamankan abort adaptif)
-  nodeProbeCap: 10000000, // cap kerja satu panggilan probing di loop DFS
-  luby: true,        // restart Luby
+  lookahead: true,
+  probeDepth: 2,
+  probeAtDepth: 2,
+  rootProbe: true,
+  rootProbeCap: 40000000,
+  nodeProbeCap: 10000000,
+  luby: true,
 };
 
-// ---------------------------------------------------------------------------
-// Util: FNV-1a 32-bit (seed kanonik deterministik)
-// ---------------------------------------------------------------------------
 function fnv1a(bytes) {
   let h = 0x811c9dc5;
   for (let i = 0; i < bytes.length; i++) {
@@ -59,10 +34,6 @@ function fnv1a(bytes) {
   return h >>> 0;
 }
 
-// ---------------------------------------------------------------------------
-// Parser puzzle.txt: "W H", lalu H baris clue baris, lalu W baris clue kolom.
-// Baris clue kosong / "0" = tanpa blok.
-// ---------------------------------------------------------------------------
 function parsePuzzle(text) {
   const lines = text.split('\n');
   let p = 0;
@@ -84,30 +55,19 @@ function parsePuzzle(text) {
   return { W, H, rowClues, colClues };
 }
 
-// ---------------------------------------------------------------------------
-// Line solver eksak (DP counting, cap 2 — cukup untuk kemungkinan/forcing).
-// Input : L, clues (array), known Uint8Array(L) (0/1/2).
-// Output: { contradiction, forcedBlack Uint8Array(L), forcedWhite Uint8Array(L) }
-//   fwd[b][i] = cara menaruh b blok pertama di i sel pertama (sel 0..i-1).
-//   bwd[b][i] = cara menaruh b blok TERAKHIR di sel [i..L).
-//   Sel p bisa hitam <=> ada blok j menutup p dgn prefix/suffix valid.
-//   Sel p bisa putih <=> ada j dgn fwd[j][p]>0 dan bwd[k-j][p+1]>0.
-// Scratch buffer dipakai ulang (single-thread, sinkron).
-// ---------------------------------------------------------------------------
 const FWD = new Uint8Array((MAX_BLOCKS + 1) * (MAX_LINE + 1));
 const BWD = new Uint8Array((MAX_BLOCKS + 1) * (MAX_LINE + 1));
 
 function lineSolve(L, clues, known, outBlack, outWhite) {
   const k = clues.length;
   const stride = MAX_LINE + 1;
-  // fwd[b][i]
   for (let b = 0; b <= k; b++) {
     const base = b * stride;
     for (let i = 0; i <= L; i++) FWD[base + i] = 0;
   }
   FWD[0] = 1;
   for (let i = 1; i <= L; i++) {
-    FWD[i] = known[i - 1] !== BLACK ? FWD[i - 1] : 0; // 0 blok: semua putih
+    FWD[i] = known[i - 1] !== BLACK ? FWD[i - 1] : 0;
   }
   for (let b = 1; b <= k; b++) {
     const c = clues[b - 1];
@@ -115,9 +75,7 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
     const prev = (b - 1) * stride;
     for (let i = 1; i <= L; i++) {
       let v = 0;
-      // sel i-1 putih: b blok di i-1 sel pertama
       if (known[i - 1] !== BLACK) v = FWD[base + i - 1];
-      // blok b-1 menutup sel [i-c .. i-1]
       const s = i - c;
       if (s >= 0) {
         let ok = true;
@@ -135,14 +93,13 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
       FWD[base + i] = v > 2 ? 2 : v;
     }
   }
-  // bwd[b][i]: b blok terakhir di sel [i..L)
   for (let b = 0; b <= k; b++) {
     const base = b * stride;
     for (let i = 0; i <= L; i++) BWD[base + i] = 0;
   }
   BWD[L] = 1;
   for (let i = L - 1; i >= 0; i--) {
-    BWD[i] = known[i] !== BLACK ? BWD[i + 1] : 0; // 0 blok: semua putih
+    BWD[i] = known[i] !== BLACK ? BWD[i + 1] : 0;
   }
   for (let b = 1; b <= k; b++) {
     const c = clues[k - b];
@@ -150,9 +107,7 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
     const prev = (b - 1) * stride;
     for (let i = L - 1; i >= 0; i--) {
       let v = 0;
-      // sel i putih: b blok di sel [i+1..L)
       if (known[i] !== BLACK) v = BWD[base + i + 1];
-      // blok (k-b) mulai di i, menutup [i .. i+c-1]
       const e = i + c;
       if (e <= L) {
         let ok = true;
@@ -171,13 +126,11 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
     }
   }
   const total = FWD[k * stride + L];
-  if (total === 0) return true; // kontradiksi
-  // sel bisa putih / bisa hitam
+  if (total === 0) return true;
   for (let p = 0; p < L; p++) {
     outBlack[p] = 0;
     outWhite[p] = 0;
     if (known[p] !== BLACK) {
-      // putih: j blok sebelum p, k-j sesudah p
       for (let j = 0; j <= k; j++) {
         if (FWD[j * stride + p] > 0 && BWD[(k - j) * stride + p + 1] > 0) {
           outWhite[p] = 1;
@@ -186,7 +139,6 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
       }
     }
     if (known[p] !== WHITE) {
-      // hitam: ada blok j menutup p
       for (let j = 0; j < k; j++) {
         const c = clues[j];
         for (let s = p - c + 1; s <= p; s++) {
@@ -209,13 +161,8 @@ function lineSolve(L, clues, known, outBlack, outWhite) {
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Cache line-solve: hash FNV-1a -> open addressing, kunci lengkap diverifikasi
-// (L, clueSig, mask hitam 3 kata + mask putih 3 kata). Kapasitas 32768/puzzle.
-// Entri menyimpan forcedBlack/forcedWhite (3 kata tiap) + flag kontradiksi.
-// ---------------------------------------------------------------------------
 const CACHE_CAP = 32768;
-const CACHE_MASKW = 3; // 70 bit -> 3 x Uint32
+const CACHE_MASKW = 3;
 
 class LineCache {
   constructor() {
@@ -255,7 +202,7 @@ class LineCache {
     let idx = h & (CACHE_CAP - 1);
     for (let probe = 0; probe < CACHE_CAP; probe++) {
       const i = (idx + probe) & (CACHE_CAP - 1);
-      if (!this.used[i]) return -1; // kosong -> miss
+      if (!this.used[i]) return -1;
       if (this.hash[i] === h && this.len[i] === L && this.clueSig[i] === sig) {
         let same = true;
         for (let w = 0; w < CACHE_MASKW; w++) {
@@ -300,10 +247,6 @@ class LineCache {
   }
 }
 
-// ---------------------------------------------------------------------------
-// PuzzleSolver: satu puzzle. Grid + trail + propagasi inkremental + DFS
-// stack eksplisit (resumable: run(workLimit) bisa dijeda & dilanjut scheduler).
-// ---------------------------------------------------------------------------
 const PROP_OK = 0;
 const PROP_CONFLICT = 1;
 const PROP_BUDGET = 2;
@@ -315,7 +258,7 @@ class PuzzleSolver {
     this.rowClues = puzzle.rowClues;
     this.colClues = puzzle.colClues;
     this.N = this.W * this.H;
-    this.grid = new Uint8Array(this.N); // 0 unknown, 1 white, 2 black
+    this.grid = new Uint8Array(this.N);
     this.unknown = this.N;
     this.cache = new LineCache();
     this.work = 0;
@@ -323,15 +266,13 @@ class PuzzleSolver {
     this.conflicts = 0;
     this.restarts = 0;
     this.solved = false;
-    this.done = false; // solved atau kehabisan anggaran final
+    this.done = false;
     this.trailCell = new Int32Array(this.N * 4);
     this.trailVal = new Uint8Array(this.N * 4);
     this.trailLen = 0;
-    this.stack = []; // frame DFS: {cell, tried, mark, order}
+    this.stack = [];
     this.dirtyR = new Uint8Array(this.H);
     this.dirtyC = new Uint8Array(this.W);
-    // Antrean sirkular: tiap garis max 1 entri hidup (flag dirty), jadi
-    // kapasitas H+1 / W+1 cukup; head/tail modulo kapasitas.
     this.capR = this.H + 1;
     this.capC = this.W + 1;
     this.qR = new Int32Array(this.capR);
@@ -342,15 +283,15 @@ class PuzzleSolver {
     this.colUnknown = new Int32Array(this.W);
     for (let r = 0; r < this.H; r++) this.rowUnknown[r] = this.W;
     for (let c = 0; c < this.W; c++) this.colUnknown[c] = this.H;
-    this.rootFixed = []; // [cell, value] pembelajaran root (bertahan restart)
-    this.probePasses = []; // [sel dicoba, sel dipaksa] per pass probing
+    this.rootFixed = [];
+    this.probePasses = [];
     this.rootUnknown = -1;
     this.rootWork = 0;
     this.conflictsSinceRestart = 0;
     this.restartLimit = LUBY_BASE;
     this.restartIdx = 0;
-    this.probedMask = 0; // bit d = probing depth<=2 sudah jalan di depth d (per restart)
-    this.rootDone = false; // fase root (propagasi+probing+rootLearn) selesai
+    this.probedMask = 0;
+    this.rootDone = false;
     this.lineKnown = new Uint8Array(MAX_LINE);
     this.lineFB = new Uint8Array(MAX_LINE);
     this.lineFW = new Uint8Array(MAX_LINE);
@@ -361,7 +302,7 @@ class PuzzleSolver {
     this.fb = new Uint32Array(CACHE_MASKW);
     this.fw = new Uint32Array(CACHE_MASKW);
     this.markAllDirty();
-    this.valueFlip = 0; // urutan nilai bergantian antar-restart (deterministik)
+    this.valueFlip = 0;
   }
 
   markAllDirty() {
@@ -401,21 +342,17 @@ class PuzzleSolver {
       this.colUnknown[c]++;
       this.work += 4;
     }
-    // Setelah undo, state = state parent (sudah fixpoint): antrean harus kosong.
     this.qRh = 0; this.qRt = 0; this.qCh = 0; this.qCt = 0;
     this.dirtyR.fill(0);
     this.dirtyC.fill(0);
   }
 
-  // Solve satu garis (baris isRow, indeks idx). Terapkan forced cells.
-  // Return: 0 ok, 1 kontradiksi, 2 anggaran habis (sebelum solve).
   solveLine(isRow, idx, workLimit) {
     const clues = isRow ? this.rowClues[idx] : this.colClues[idx];
     const L = isRow ? this.W : this.H;
     const k = clues.length;
-    const cost = W_DP(k, L) + 8; // DP + cache lookup
+    const cost = W_DP(k, L) + 8;
     if (this.work + cost > workLimit) return PROP_BUDGET;
-    // bangun known[]
     if (isRow) {
       const base = idx * this.W;
       for (let i = 0; i < L; i++) this.lineKnown[i] = this.grid[base + i];
@@ -431,7 +368,6 @@ class PuzzleSolver {
     }
     this.work += W_DP(k, L);
     const contra = lineSolve(L, clues, this.lineKnown, this.lineFB, this.lineFW);
-    // ubah hasil ke mask kata
     this.fb[0] = 0; this.fb[1] = 0; this.fb[2] = 0;
     this.fw[0] = 0; this.fw[1] = 0; this.fw[2] = 0;
     if (!contra) {
@@ -462,7 +398,6 @@ class PuzzleSolver {
     return PROP_OK;
   }
 
-  // Propagasi sampai fixpoint / konflik / anggaran habis.
   propagate(workLimit) {
     while (this.qRh !== this.qRt || this.qCh !== this.qCt) {
       while (this.qRh !== this.qRt) {
@@ -483,9 +418,6 @@ class PuzzleSolver {
     return PROP_OK;
   }
 
-  // Trial: tetapkan cell=val, propagasi terbatas. Kembalikan {st, gained}
-  // dan UNDO ke mark awal. st: 0 ok, 1 konflik, 2 anggaran.
-  // gained = deduksi TAMBAHAN di luar sel trial itu sendiri.
   trial(cell, val, workLimit) {
     const mark = this.trailLen;
     const unkBefore = this.unknown;
@@ -496,8 +428,6 @@ class PuzzleSolver {
     return { st, gained };
   }
 
-  // Pilih sel cabang: unknown gabungan baris+kolom terendah, tie-break
-  // row-major terendah. Kembalikan indeks sel atau -1.
   pickCell() {
     let best = -1;
     let bestScore = 1e9;
@@ -513,7 +443,6 @@ class PuzzleSolver {
     return best;
   }
 
-  // Kandidat lookahead: K sel terbaik menurut skor pickCell (urutan scan).
   topCandidates(K) {
     const out = [];
     let best = [];
@@ -531,10 +460,6 @@ class PuzzleSolver {
     return out;
   }
 
-  // Lookahead selektif K=16 di node ini: untuk tiap kandidat, uji kedua nilai
-  // dgn propagasi terbatas. Bila satu nilai kontradiksi -> paksa lawannya
-  // (sebagai deduksi node ini). Kembalikan sel cabang terbaik + urutan nilai.
-  // Return null bila ada deduksi paksa diterapkan (panggil propagate lagi).
   lookahead(workLimit) {
     if (!CFG.lookahead) {
       const cell = this.pickCell();
@@ -551,7 +476,7 @@ class PuzzleSolver {
       const tw = this.trial(cell, WHITE, workLimit);
       if (tw.st === PROP_CONFLICT) {
         this.assign(cell, BLACK);
-        return null; // deduksi paksa: propagasi ulang
+        return null;
       }
       if (tw.st === PROP_BUDGET) continue;
       const tb = this.trial(cell, BLACK, workLimit);
@@ -564,8 +489,6 @@ class PuzzleSolver {
       if (gain > bestGain) {
         bestGain = gain;
         bestCell = cell;
-        // nilai yang lebih memaksa (lebih banyak deduksi) dicoba duluan;
-        // tie: urutan restart (white-first / black-first bergantian).
         bestFirst = tw.gained >= tb.gained ? WHITE : BLACK;
         if (this.valueFlip === 1 && tw.gained === tb.gained) bestFirst = BLACK;
       }
@@ -574,16 +497,9 @@ class PuzzleSolver {
     return { cell: bestCell, first: bestFirst };
   }
 
-  // Full probing depth<=2 di root / node dangkal: untuk tiap sel unknown,
-  // uji kedua nilai; bila satu kontradiksi -> paksa lawannya. Ulangi pass
-  // sampai tak ada perubahan. Depth 2: di dalam trial, probing bersarang
-  // atas K kecil kandidat (hanya bila trial belum kontradiksi).
-  // Return: 0 ok, 1 konflik, 2 anggaran.
   probingPass(workLimit, depth) {
     let changed = true;
     let passes = 0;
-    // Probing bersarang (depth 2) hanya untuk kandidat teratas — kalau untuk
-    // semua sel, biayanya meledak (root i007: 300 jt kerja habis tanpa node).
     const nestedSet = new Set(this.topCandidates(16));
     while (changed && passes < 4) {
       changed = false;
@@ -595,10 +511,6 @@ class PuzzleSolver {
       for (const cell of cands) {
         if (this.grid[cell] !== UNKNOWN) continue;
         if (this.work >= workLimit) return PROP_BUDGET;
-        // Abort adaptif: bila pass ini BELUM memaksa satu sel pun setelah
-        // 256 sel berturut-turut, pass ini mandul — berhenti (hemat kerja utk
-        // puzzle datar spt i007). Pass yang sudah produktif jalan sampai habis
-        // (cascade i005 butuh pass penuh).
         if (forced === 0 && missStreak >= 256) break;
         tried++;
         const tw = this.trial(cell, WHITE, workLimit);
@@ -613,7 +525,6 @@ class PuzzleSolver {
         }
         if (tw.st === PROP_BUDGET) return PROP_BUDGET;
         if (depth >= 2 && tw.gained === 0 && nestedSet.has(cell)) {
-          // probing bersarang: di dalam trial WHITE, uji kandidat lain
           const nested = this.nestedProbe(cell, WHITE, workLimit);
           if (nested === 1) {
             this.assign(cell, BLACK);
@@ -657,10 +568,6 @@ class PuzzleSolver {
     return PROP_OK;
   }
 
-  // Di dalam trial cell=val (sudah di-assign oleh pemanggil? tidak — di sini
-  // kita lakukan trial sendiri): uji apakah trial itu sendiri kontradiksi
-  // lewat probing bersarang atas K=8 kandidat. Return 1 bila trial terbukti
-  // kontradiksi, 0 bila tidak, 2 bila anggaran habis.
   nestedProbe(cell, val, workLimit) {
     const mark = this.trailLen;
     this.assign(cell, val);
@@ -694,8 +601,6 @@ class PuzzleSolver {
     return 0;
   }
 
-  // Binary learning root: top-6 kandidat di-probe depth-2; kontradiksi satu
-  // nilai -> tetapkan lawannya permanen di root (bertahan restart).
   rootLearn(workLimit) {
     const cands = this.topCandidates(ROOT_LEARN_TOP);
     for (const cell of cands) {
@@ -724,7 +629,6 @@ class PuzzleSolver {
   }
 
   luby(n) {
-    // Luby sequence: 1,1,2,1,1,2,4,1,1,2,1,1,2,4,8,...
     let k = 1;
     while ((1 << k) - 1 < n) k++;
     if (n === (1 << k) - 1) return 1 << (k - 1);
@@ -738,18 +642,13 @@ class PuzzleSolver {
     this.restartLimit = LUBY_BASE * this.luby(this.restartIdx);
     this.valueFlip = this.restartIdx & 1;
     this.probedMask = 0;
-    // undo semua kecuali rootFixed (diterapkan ulang)
     this.undoTo(0);
     this.stack.length = 0;
     for (const [cell, val] of this.rootFixed) this.assign(cell, val);
     this.markAllDirty();
   }
 
-  // Satu langkah DFS. Kembalikan 'solved' | 'paused' | 'failed' (habis: tak
-  // ada solusi di ruang ini — mustahil utk puzzle generator, tapi ditangani).
   run(workLimit) {
-    // Fase root: propagasi + probing depth<=2 + binary learning (sekali saja;
-    // bila dijeda di tengah, lanjutkan lagi saat run berikutnya dipanggil).
     if (!this.rootDone) {
       let st = this.propagate(workLimit);
       if (st === PROP_CONFLICT) { this.done = true; return 'failed'; }
@@ -758,7 +657,6 @@ class PuzzleSolver {
         const rpLimit = Math.min(workLimit, this.work + CFG.rootProbeCap);
         st = this.probingPass(rpLimit, CFG.probeDepth);
         if (st === PROP_CONFLICT) { this.done = true; return 'failed'; }
-        // Cap root tercapai (work < workLimit) -> lanjut DFS, bukan paused.
         if (st === PROP_BUDGET && this.work >= workLimit) return 'paused';
         this.probedMask |= 1;
         st = this.rootLearn(rpLimit);
@@ -788,11 +686,9 @@ class PuzzleSolver {
         this.done = true;
         return 'solved';
       }
-      // branching: lookahead selektif (bisa menerapkan deduksi paksa)
       const depth = this.stack.length;
       let pick = null;
       if (depth <= CFG.probeAtDepth && CFG.probeDepth >= 1 && ((this.probedMask >> depth) & 1) === 0) {
-        // node dangkal: probing penuh sekali per (restart, depth), lalu lookahead
         this.probedMask |= 1 << depth;
         const npLimit = Math.min(workLimit, this.work + CFG.nodeProbeCap);
         const ps = this.probingPass(npLimit, CFG.probeDepth);
@@ -807,7 +703,7 @@ class PuzzleSolver {
         if (this.unknown === 0) { this.solved = true; this.done = true; return 'solved'; }
       }
       pick = this.lookahead(workLimit);
-      if (pick === null) continue; // deduksi paksa diterapkan; propagasi lagi
+      if (pick === null) continue;
       if (this.work >= workLimit) return 'paused';
       this.nodes++;
       const mark = this.trailLen;
@@ -815,12 +711,10 @@ class PuzzleSolver {
       const second = first === WHITE ? BLACK : WHITE;
       this.stack.push({ cell: pick.cell, tried: 0, mark, first, second });
       this.assign(pick.cell, first);
-      this.stack[this.stack.length - 1].tried = 1; // bit 1 = first sudah dicoba
+      this.stack[this.stack.length - 1].tried = 1;
     }
   }
 
-  // Backtrack ke frame yang masih punya nilai belum dicoba. false = habis.
-  // tried: bit 1 = first sudah dicoba, bit 2 = second sudah dicoba.
   backtrack() {
     while (this.stack.length > 0) {
       const fr = this.stack[this.stack.length - 1];
@@ -835,7 +729,6 @@ class PuzzleSolver {
     return false;
   }
 
-  // Grid solusi sebagai string (format checker). Dipanggil hanya bila solved.
   solutionText() {
     const lines = [];
     for (let r = 0; r < this.H; r++) {
@@ -845,7 +738,6 @@ class PuzzleSolver {
     }
     return lines.join('\n') + '\n';
   }
-  // F1: hanya sel hitam yang terbukti di root; sisanya putih (format-valid).
   rootOnlyText() {
     const lines = [];
     for (let r = 0; r < this.H; r++) {
@@ -858,7 +750,6 @@ class PuzzleSolver {
     }
     return lines.join('\n') + '\n';
   }
-  // F0: semua putih.
   allWhiteText() {
     const row = '.'.repeat(this.W);
     const lines = [];
@@ -867,21 +758,6 @@ class PuzzleSolver {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Scheduler P0-P3 (FINAL LOCK v4, alokasi 10/30/30/30 atas G_TOTAL):
-//   P0: puzzle kecil (sisi <= 50) — i001-i006 — dikerjakan dulu, berurutan
-//       dari yang terkecil (paling murah dulu), anggaran gabungan 75% G
-//       (biaya terukur puzzle kecil ~75 jt unit; cap v4 10% tidak muat —
-//       realita biaya mengalahkan alokasi teori; yang dijaga: total <= G).
-//   P1: eksplorasi awal 4 puzzle besar, masing-masing 1/4 sisa.
-//   P2: redistribusi sisa ke puzzle besar yang belum selesai (round-robin).
-//   P3: dorongan akhir ke puzzle besar paling menjanjikan (unknown paling
-//       sedikit) dengan seluruh sisa anggaran.
-//   Per puzzle besar maks 35% G. Preemption: DFS resumable (explicit stack),
-//   state dipertahankan antar-fase; root learning bertahan restart.
-// Fallback: F2 grid terverifikasi (solved) | F1 hanya hitam terbukti root |
-//   F0 semua putih. Selalu 10 file format-valid -> passed=1.
-// ---------------------------------------------------------------------------
 const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008', 'i009', 'i010'];
 
 function readPuzzle(id) {
@@ -908,7 +784,6 @@ function main() {
     return st;
   };
 
-  // --- P0: puzzle kecil dulu (sisi max <= 50), urut ukuran menaik ---
   const small = [];
   const big = [];
   for (const id of IDS) {
@@ -937,7 +812,6 @@ function main() {
     else results[id] = 'F1';
   }
 
-  // --- P1: eksplorasi awal puzzle besar, 1/4 sisa tiap puzzle (maks 35% G) ---
   {
     const remaining = G_TOTAL - totalWork;
     if (remaining > 0 && big.length > 0) {
@@ -953,7 +827,6 @@ function main() {
     }
   }
 
-  // --- P2: redistribusi sisa (round-robin, 2 putaran) ---
   for (let round = 0; round < 2; round++) {
     const remaining = G_TOTAL - totalWork;
     if (remaining <= 0) break;
@@ -974,7 +847,6 @@ function main() {
     if (!progressed) break;
   }
 
-  // --- P3: dorongan akhir ke yang paling menjanjikan (unknown tersedikit) ---
   {
     const open = big
       .filter((id) => !solvers[id].solved && !solvers[id].done)
@@ -991,7 +863,6 @@ function main() {
     }
   }
 
-  // --- Tulis jawaban (F2 solved / F1 root-only / F0 all-white) ---
   for (const id of IDS) {
     const s = solvers[id];
     if (!s) {
